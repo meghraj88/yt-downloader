@@ -13,6 +13,8 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, quote
@@ -84,7 +86,7 @@ def find_ytdlp():
 
 
 YTDLP = find_ytdlp()
-YT_CLIENTS = os.environ.get("YTDL_CLIENTS", "tv,web_safari,mweb,web")
+YT_CLIENTS = os.environ.get("YTDL_CLIENTS", "tv,web_safari,mweb,web,default")
 YT_EXTRACTOR_ARGS = "youtube:player_client=" + YT_CLIENTS
 FFMPEG = shutil.which("ffmpeg")
 
@@ -100,6 +102,366 @@ STAGE_AUDIO = "MP3 बन रहा है"
 STAGE_CUT = "क्लिप काटी जा रही है (सटीक कट)"
 STAGE_FIX = "फ़ाइल तैयार की जा रही है"
 STAGE_DONE = "तैयार"
+STAGE_IMPORTLY = "Importly से डाउनलोड हो रहा है"
+STAGE_IMPORTLY_FALLBACK = "YouTube ने रोका — Importly से लाया जा रहा है"
+STAGE_IMPORTLY_QUEUE = "Importly में कतार में है"
+STAGE_IMPORTLY_FILE = "Importly से फ़ाइल आ रही है"
+
+# ---------- Importly fallback ----------
+# When YouTube blocks yt-dlp (datacenter IPs on Render), the same link is imported
+# through https://api.importly.io and the finished file is saved locally, so the
+# rest of the app (/api/file, jobs, UI) works unchanged.
+IMPORTLY_API = (os.environ.get("IMPORTLY_API_URL") or "https://api.importly.io").rstrip("/")
+IMPORTLY_KEY_FILE = os.environ.get(
+    "IMPORTLY_KEY_FILE", os.path.join(HOME, ".antigem_bridge", "importly.env")
+)
+IMPORTLY_POLL = float(os.environ.get("IMPORTLY_POLL") or 3)
+IMPORTLY_TIMEOUT = float(os.environ.get("IMPORTLY_TIMEOUT") or 480)
+# H.264/AAC plays on every phone; AV1/VP9 files are smaller but often won't play.
+IMPORTLY_COMPAT = (os.environ.get("IMPORTLY_COMPAT_CODECS", "1") or "").lower() not in (
+    "0",
+    "false",
+    "no",
+)
+IMPORTLY_QUALITIES = (144, 240, 360, 480, 720, 1080, 1440, 2160)
+IMPORTLY_MAX_BEST = 1080  # cap "best" so a 4K import can't drain the balance
+
+
+def detect_hosted():
+    """True where yt-dlp is blocked anyway (Render, Docker) — Importly first there."""
+    flag = (os.environ.get("YTDL_HOSTED") or "").strip()
+    if flag:
+        return flag.lower() not in ("0", "false", "no", "off")
+    if os.path.exists("/.dockerenv"):
+        return True
+    if os.environ.get("RENDER") or os.environ.get("RENDER_EXTERNAL_URL"):
+        return True
+    try:
+        return int(os.environ.get("PORT") or 0) == 10000
+    except (TypeError, ValueError):
+        return False
+
+
+HOSTED = detect_hosted()
+
+_IMPORTLY_KEY = None
+_IMPORTLY_KEY_READ = False
+
+
+def importly_key():
+    """API key from env first (Render), then the phone's local env file. Never sent to the browser."""
+    global _IMPORTLY_KEY, _IMPORTLY_KEY_READ
+    if _IMPORTLY_KEY_READ:
+        return _IMPORTLY_KEY
+    _IMPORTLY_KEY_READ = True
+    key = (os.environ.get("IMPORTLY_API_KEY") or "").strip()
+    if not key:
+        try:
+            with open(IMPORTLY_KEY_FILE, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line or line.startswith("#") or "=" not in line:
+                        continue
+                    k, v = line.split("=", 1)
+                    k = k.strip()
+                    if k.startswith("export "):
+                        k = k[7:].strip()
+                    if k == "IMPORTLY_API_KEY":
+                        key = v.strip().strip('"').strip("'")
+                        break
+        except Exception:
+            key = ""
+    _IMPORTLY_KEY = key
+    return key
+
+
+class _Cancelled(Exception):
+    pass
+
+
+def _importly_call(method, path, payload=None, extra_headers=None, timeout=60):
+    """One JSON call to Importly; raises RuntimeError with a Hindi message on failure."""
+    key = importly_key()
+    if not key:
+        raise RuntimeError("Importly key सेट नहीं है")
+    url = path if path.startswith("http") else IMPORTLY_API + path
+    data = None
+    headers = {
+        "Authorization": "Bearer " + key,
+        "Accept": "application/json",
+        "User-Agent": "yt-downloader/1.0",
+    }
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    for k, v in (extra_headers or {}).items():
+        headers[k] = v
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read()
+    except urllib.error.HTTPError as e:
+        body = ""
+        try:
+            body = e.read().decode("utf-8", "replace")
+        except Exception:
+            pass
+        msg = code = ""
+        retry = None
+        try:
+            err = json.loads(body)
+            msg = err.get("error") or err.get("message") or ""
+            code = err.get("code") or ""
+            retry = err.get("retryAfterSeconds")
+        except Exception:
+            pass
+        if e.code == 402 or code == "INSUFFICIENT_BALANCE":
+            raise RuntimeError("Importly का बैलेंस कम है — %s" % (msg or "credits डालें"))
+        if e.code == 429 or code == "RATE_LIMITED":
+            raise RuntimeError(
+                "Importly अभी व्यस्त है — %s सेकंड बाद फिर कोशिश करें" % (retry or 30)
+            )
+        raise RuntimeError("Importly गड़बड़ी (%d): %s" % (e.code, msg or code or body[:180]))
+    except urllib.error.URLError as e:
+        raise RuntimeError("Importly से जुड़ नहीं पाए: %s" % (e.reason,))
+    except TimeoutError:
+        raise RuntimeError("Importly का जवाब नहीं आया")
+    try:
+        return json.loads(raw.decode("utf-8", "replace"))
+    except Exception:
+        raise RuntimeError("Importly का जवाब समझ नहीं आया")
+
+
+def importly_payload(job):
+    """Map the app's video/clip/mp3 modes onto Importly's /import options."""
+    payload = {"url": job["url"]}
+    audio_only = job["mode"] == "audio" or (job["mode"] == "clip" and job.get("audio_only"))
+    if audio_only:
+        payload["includeVideo"] = False
+        payload["audioFormat"] = "mp3"
+        payload["audioQuality"] = "best"
+    else:
+        q = job.get("quality") or 0
+        if q not in IMPORTLY_QUALITIES or q > IMPORTLY_MAX_BEST:
+            q = IMPORTLY_MAX_BEST
+        payload["videoQuality"] = "%dp" % q
+        if IMPORTLY_COMPAT:
+            payload["compatibleCodecs"] = True
+    if job["mode"] == "clip":
+        payload["clip"] = {
+            "start": round(float(job.get("start") or 0), 3),
+            "end": round(float(job.get("end") or 0), 3),
+        }
+    return payload
+
+
+def importly_wait(job_id, job, label=STAGE_IMPORTLY_QUEUE):
+    """Poll an import until it finishes and return its result dict."""
+    deadline = time.time() + IMPORTLY_TIMEOUT
+    started = time.time()
+    while True:
+        if job.get("cancelled"):
+            raise _Cancelled()
+        left = deadline - time.time()
+        if left <= 0:
+            raise RuntimeError("Importly ने %d मिनट में फ़ाइल नहीं दी" % (IMPORTLY_TIMEOUT // 60))
+        time.sleep(min(IMPORTLY_POLL, max(0.5, left)))
+        body = _importly_call("GET", "/import/status?id=" + quote(job_id))
+        data = body.get("data") or {}
+        status = data.get("status") or ""
+        if status == "completed":
+            result = data.get("result") or {}
+            if not result.get("mediaUrl"):
+                raise RuntimeError("Importly ने फ़ाइल का लिंक नहीं दिया")
+            return result
+        if status == "failed":
+            raise RuntimeError(
+                "Importly: %s" % (data.get("message") or data.get("code") or "डाउनलोड नहीं हुआ")
+            )
+        job["stage"] = "%s (%ds)" % (label, int(time.time() - started))
+
+
+def _safe_name(text, limit=90):
+    text = re.sub(r"\s+", " ", str(text or "")).strip()
+    for ch, rep in (
+        ("/", "⧸"),
+        ("\\", "⧹"),
+        (":", "："),
+        ("*", "＊"),
+        ("?", "？"),
+        ('"', "＂"),
+        ("<", "＜"),
+        (">", "＞"),
+        ("|", "｜"),
+    ):
+        text = text.replace(ch, rep)
+    text = text.replace("\x00", "").strip(" .")
+    return text[:limit] or "video"
+
+
+def importly_filename(job, result):
+    """Build a local name like the yt-dlp ones, so clips and re-downloads don't collide."""
+    name = result.get("filename") or ""
+    ext = os.path.splitext(name)[1].lower().lstrip(".")
+    mime = (result.get("mimeType") or "").lower()
+    if ext not in ("mp4", "mp3", "webm", "mkv", "m4a", "mov", "opus", "wav", "flac"):
+        ext = "mp3" if mime.startswith("audio/") else ("mp4" if mime.startswith("video/") else "")
+    if not ext:
+        audio_only = job["mode"] == "audio" or job.get("audio_only")
+        ext = "mp3" if audio_only else "mp4"
+    base = _safe_name(job.get("title") or result.get("title") or "video", 80)
+    vid = _safe_name(job.get("video_id") or "", 24)
+    if vid:
+        base += " [%s]" % vid
+    if job["mode"] == "clip":
+        base += " [clip %s-%s]" % (human_ts(job.get("start")), human_ts(job.get("end")))
+    return base + "." + ext
+
+
+def _unique_path(name):
+    base, ext = os.path.splitext(name)
+    path = os.path.join(OUT_DIR, name)
+    n = 2
+    while os.path.exists(path):
+        path = os.path.join(OUT_DIR, "%s (%d)%s" % (base, n, ext))
+        n += 1
+    return path
+
+
+def importly_fetch(media_url, path, job):
+    """Download Importly's signed file into path, reporting progress to the job."""
+    tmp = path + ".part"
+    req = urllib.request.Request(media_url, headers={"User-Agent": "yt-downloader/1.0"})
+    try:
+        resp = urllib.request.urlopen(req, timeout=90)
+    except urllib.error.HTTPError as e:
+        raise RuntimeError("Importly की फ़ाइल नहीं खुली (HTTP %d)" % e.code)
+    except urllib.error.URLError as e:
+        raise RuntimeError("Importly की फ़ाइल नहीं खुली: %s" % (e.reason,))
+    total = 0
+    try:
+        total = int(resp.headers.get("Content-Length") or 0)
+    except Exception:
+        total = 0
+    got = 0
+    job["stage"] = STAGE_IMPORTLY_FILE
+    job["percent"] = 0
+    try:
+        with open(tmp, "wb") as f:
+            while True:
+                if job.get("cancelled"):
+                    raise _Cancelled()
+                chunk = resp.read(256 * 1024)
+                if not chunk:
+                    break
+                f.write(chunk)
+                got += len(chunk)
+                if total:
+                    job["percent"] = min(99.0, got * 100.0 / total)
+                    job["speed"] = "%s / %s" % (human_size(got), human_size(total))
+                else:
+                    job["speed"] = human_size(got)
+    except _Cancelled:
+        try:
+            os.remove(tmp)
+        except Exception:
+            pass
+        raise
+    except Exception as e:  # noqa: BLE001
+        try:
+            os.remove(tmp)
+        except Exception:
+            pass
+        raise RuntimeError("Importly की फ़ाइल डाउनलोड नहीं हुई: %s" % e)
+    finally:
+        try:
+            resp.close()
+        except Exception:
+            pass
+    if total and got < total:
+        raise RuntimeError("Importly की फ़ाइल अधूरी आई (%s / %s)" % (human_size(got), human_size(total)))
+    os.replace(tmp, path)
+    return got
+
+
+def _run_importly(job, fallback=False):
+    """Run one job through Importly and save its file. Raises on failure."""
+    label = STAGE_IMPORTLY_FALLBACK if fallback else STAGE_IMPORTLY
+    job["stage"] = label
+    job["percent"] = 0
+    job["speed"] = ""
+    job["eta"] = ""
+    body = _importly_call(
+        "POST", "/import", importly_payload(job), extra_headers={"Idempotency-Key": job["id"]}
+    )
+    data = body.get("data") or {}
+    job_id = data.get("jobId")
+    if not body.get("success") or not job_id:
+        raise RuntimeError("Importly ने जॉब नहीं बनाई: %s" % (body.get("error") or "अज्ञात"))
+    job["importly_id"] = job_id
+    result = importly_wait(job_id, job, label=label)
+    job["stage"] = STAGE_IMPORTLY_FILE
+    path = _unique_path(importly_filename(job, result))
+    size = importly_fetch(result["mediaUrl"], path, job)
+    if not job.get("title") and result.get("title"):
+        job["title"] = result["title"]
+    job["file"] = path
+    job["size"] = size
+    job["percent"] = 100
+    job["speed"] = ""
+    job["eta"] = ""
+    job["stage"] = STAGE_DONE
+    job["status"] = "done"
+    job["finished"] = time.time()
+    job["cost"] = result.get("costInDollars")
+
+
+def importly_info(url):
+    """Video info from Importly's metadata endpoint, used when yt-dlp is blocked."""
+    body = _importly_call("POST", "/metadata", {"url": url})
+    data = body.get("data") or {}
+    job_id = data.get("jobId")
+    if not body.get("success") or not job_id:
+        raise RuntimeError("Importly: %s" % (body.get("error") or "जानकारी नहीं मिली"))
+    deadline = time.time() + 120
+    result = None
+    while time.time() < deadline:
+        time.sleep(2)
+        st = _importly_call("GET", "/metadata/status?id=" + quote(job_id))
+        d = st.get("data") or {}
+        if d.get("status") == "completed":
+            result = d.get("result") or {}
+            break
+        if d.get("status") == "failed":
+            raise RuntimeError("Importly: %s" % (d.get("message") or "जानकारी नहीं मिली"))
+    if not result:
+        raise RuntimeError("Importly से जानकारी में बहुत देर लगी")
+    heights = {}
+    sizes = {}
+    for row in ((result.get("downloadOptions") or {}).get("video") or []):
+        try:
+            h = int(row.get("height") or 0)
+        except (TypeError, ValueError):
+            h = 0
+        if not h:
+            continue
+        size = int(row.get("estimatedBytes") or 0)
+        heights[h] = max(heights.get(h) or 0, size)
+        if size:
+            sizes[str(h)] = size
+    return {
+        "id": result.get("id") or "",
+        "url": result.get("webpage_url") or url,
+        "title": result.get("title") or result.get("fulltitle") or "वीडियो",
+        "thumbnail": result.get("thumbnail") or "",
+        "duration": result.get("duration") or 0,
+        "uploader": result.get("uploader") or result.get("channel") or "",
+        "view_count": result.get("view_count") or 0,
+        "heights": sorted(heights.keys(), reverse=True),
+        "sizes": sizes,
+        "is_live": bool(result.get("is_live")),
+        "source": "importly",
+    }
 
 
 def parse_time(value):
@@ -260,6 +622,153 @@ def _cleanup_partials(job):
                 pass
 
 
+def _run_ytdlp(job):
+    """Download with yt-dlp. Returns "" on success/cancel, else the error text."""
+    cmd = build_cmd(job)
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+            errors="replace",
+            cwd=OUT_DIR,
+            env=ENV,
+        )
+    except Exception as e:  # noqa: BLE001
+        return "yt-dlp शुरू नहीं हो पाया: %s" % e
+    job["proc"] = proc
+    parts = []
+    final_path = None
+    last_error = ""
+    clip_dur = (job.get("end") or 0) - (job.get("start") or 0)
+    try:
+        assert proc.stdout is not None
+        while True:
+            raw = proc.stdout.readline()
+            if not raw:
+                break
+            line = ANSI_RE.sub("", raw).replace("\r", "").strip()
+            if not line:
+                continue
+            if line.startswith("@@P|"):
+                fields = line.split("|")
+                if len(fields) >= 4:
+                    pct_s = fields[1].replace("%", "").strip()
+                    try:
+                        pct = max(0.0, min(100.0, float(pct_s)))
+                    except ValueError:
+                        pct = 0.0
+                    if not parts:
+                        parts.append({"pct": 0.0})
+                    parts[-1]["pct"] = pct
+                    job["percent"] = sum(p["pct"] for p in parts) / len(parts)
+                    job["speed"] = fields[2].strip()
+                    job["eta"] = fields[3].strip()
+                continue
+            if line.startswith("[download] Destination:"):
+                parts.append({"pct": 0.0})
+                if len(parts) > 1:
+                    parts[0]["pct"] = 100.0
+                job["stage"] = STAGE_DOWNLOAD
+                if not job["percent"]:
+                    job["percent"] = 0
+                continue
+            if "[Merger] Merging formats into" in line:
+                m = re.search(r'into "(.*)"', line)
+                if m:
+                    final_path = m.group(1)
+                job["stage"] = STAGE_MERGE
+                job["percent"] = max(job.get("percent") or 0, 100.0)
+                continue
+            if "[ExtractAudio] Destination:" in line:
+                final_path = line.split("[ExtractAudio] Destination:", 1)[1].strip()
+                job["stage"] = STAGE_AUDIO
+                job["percent"] = max(job.get("percent") or 0, 100.0)
+                continue
+            m_time = FF_TIME_RE.search(line)
+            if m_time and job["mode"] == "clip" and clip_dur > 0:
+                t = (
+                    int(m_time.group(1)) * 3600
+                    + int(m_time.group(2)) * 60
+                    + float(m_time.group(3))
+                )
+                job["percent"] = min(100.0, max(job.get("percent") or 0, t / clip_dur * 100))
+                job["stage"] = STAGE_CUT
+                continue
+            if line.startswith("frame=") or "frame= " in line or line.startswith("size="):
+                if job["mode"] == "clip":
+                    job["stage"] = STAGE_CUT
+                continue
+            if line.startswith("[Fixup") or line.startswith("[VideoConvertor]"):
+                job["stage"] = STAGE_FIX
+                continue
+            if line.startswith("ERROR:") or line.startswith("yt-dlp: error"):
+                last_error = line
+                continue
+    except Exception as e:  # noqa: BLE001
+        last_error = str(e)
+    rc = proc.wait()
+    job["proc"] = None
+    job["speed"] = ""
+    job["eta"] = ""
+    if job.get("cancelled") or rc in (-9, -15, 130):
+        job["status"] = "cancelled"
+        job["stage"] = "रद्द किया गया"
+        _cleanup_partials(job)
+        return ""
+    if rc != 0:
+        return last_error or "yt-dlp बंद हो गया (कोड %d)" % rc
+    path = final_path.strip() if final_path else None
+    if path and not os.path.isabs(path):
+        path = os.path.join(OUT_DIR, path)
+    if not path or not os.path.exists(path):
+        path = _find_output(job)
+    if not path or not os.path.exists(path):
+        return "फ़ाइल नहीं मिली"
+    job["file"] = path
+    try:
+        job["size"] = os.path.getsize(path)
+    except Exception:
+        job["size"] = 0
+    job["percent"] = 100
+    job["stage"] = STAGE_DONE
+    job["status"] = "done"
+    job["finished"] = time.time()
+    return ""
+
+
+def _fail(job, message):
+    job["status"] = "error"
+    job["error"] = str(message) or "गड़बड़ी"
+    job["stage"] = "गड़बड़ी"
+    job["speed"] = ""
+    job["eta"] = ""
+    job["finished"] = time.time()
+
+
+def _cancel(job):
+    job["status"] = "cancelled"
+    job["stage"] = "रद्द किया गया"
+    job["speed"] = ""
+    job["eta"] = ""
+    _cleanup_partials(job)
+
+
+def _try_importly(job):
+    """Importly run for this job: True when the file is ready."""
+    try:
+        _run_importly(job)
+        return True
+    except _Cancelled:
+        _cancel(job)
+        return True
+    except Exception as e:  # noqa: BLE001
+        _fail(job, e)
+        return True
+
+
 def _run_job(job):
     with SLOTS:
         if job.get("cancelled"):
@@ -268,124 +777,34 @@ def _run_job(job):
         job["status"] = "running"
         job["stage"] = "शुरू हो रहा है"
         job["started"] = time.time()
-        cmd = build_cmd(job)
-        try:
-            proc = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                bufsize=1,
-                errors="replace",
-                cwd=OUT_DIR,
-                env=ENV,
-            )
-        except Exception as e:  # noqa: BLE001
-            job["status"] = "error"
-            job["error"] = "yt-dlp शुरू नहीं हो पाया: %s" % e
+        has_importly = bool(importly_key())
+        if has_importly and HOSTED:
+            # Datacenter IP: yt-dlp only wastes a minute before YouTube blocks it.
+            _try_importly(job)
             return
-        job["proc"] = proc
-        parts = []
-        final_path = None
-        last_error = ""
-        clip_dur = (job.get("end") or 0) - (job.get("start") or 0)
-        try:
-            assert proc.stdout is not None
-            while True:
-                raw = proc.stdout.readline()
-                if not raw:
-                    break
-                line = ANSI_RE.sub("", raw).replace("\r", "").strip()
-                if not line:
-                    continue
-                if line.startswith("@@P|"):
-                    fields = line.split("|")
-                    if len(fields) >= 4:
-                        pct_s = fields[1].replace("%", "").strip()
-                        try:
-                            pct = max(0.0, min(100.0, float(pct_s)))
-                        except ValueError:
-                            pct = 0.0
-                        if not parts:
-                            parts.append({"pct": 0.0})
-                        parts[-1]["pct"] = pct
-                        job["percent"] = sum(p["pct"] for p in parts) / len(parts)
-                        job["speed"] = fields[2].strip()
-                        job["eta"] = fields[3].strip()
-                    continue
-                if line.startswith("[download] Destination:"):
-                    parts.append({"pct": 0.0})
-                    if len(parts) > 1:
-                        parts[0]["pct"] = 100.0
-                    job["stage"] = STAGE_DOWNLOAD
-                    if not job["percent"]:
-                        job["percent"] = 0
-                    continue
-                if "[Merger] Merging formats into" in line:
-                    m = re.search(r'into "(.*)"', line)
-                    if m:
-                        final_path = m.group(1)
-                    job["stage"] = STAGE_MERGE
-                    job["percent"] = max(job.get("percent") or 0, 100.0)
-                    continue
-                if "[ExtractAudio] Destination:" in line:
-                    final_path = line.split("[ExtractAudio] Destination:", 1)[1].strip()
-                    job["stage"] = STAGE_AUDIO
-                    job["percent"] = max(job.get("percent") or 0, 100.0)
-                    continue
-                m_time = FF_TIME_RE.search(line)
-                if m_time and job["mode"] == "clip" and clip_dur > 0:
-                    t = (
-                        int(m_time.group(1)) * 3600
-                        + int(m_time.group(2)) * 60
-                        + float(m_time.group(3))
-                    )
-                    job["percent"] = min(100.0, max(job.get("percent") or 0, t / clip_dur * 100))
-                    job["stage"] = STAGE_CUT
-                    continue
-                if line.startswith("frame=") or "frame= " in line or line.startswith("size="):
-                    if job["mode"] == "clip":
-                        job["stage"] = STAGE_CUT
-                    continue
-                if line.startswith("[Fixup") or line.startswith("[VideoConvertor]"):
-                    job["stage"] = STAGE_FIX
-                    continue
-                if line.startswith("ERROR:") or line.startswith("yt-dlp: error"):
-                    last_error = line
-                    continue
-        except Exception as e:  # noqa: BLE001
-            last_error = str(e)
-        rc = proc.wait()
-        job["proc"] = None
-        job["speed"] = ""
-        job["eta"] = ""
-        if job.get("cancelled") or rc in (-9, -15, 130):
-            job["status"] = "cancelled"
-            job["stage"] = "रद्द किया गया"
+        if not YTDLP:
+            if has_importly:
+                _try_importly(job)
+            else:
+                _fail(job, "yt-dlp नहीं मिला")
+            return
+        err = _run_ytdlp(job)
+        if job["status"] in ("done", "cancelled") or not err:
+            return
+        if has_importly and not job.get("cancelled"):
+            # Blocked or broken: same link through Importly, same job and file links.
             _cleanup_partials(job)
+            job["percent"] = 0
+            job["speed"] = ""
+            job["eta"] = ""
+            try:
+                _run_importly(job, fallback=True)
+            except _Cancelled:
+                _cancel(job)
+            except Exception as e:  # noqa: BLE001
+                _fail(job, "%s · Importly: %s" % (err, e))
             return
-        if rc != 0:
-            job["status"] = "error"
-            job["error"] = last_error or "yt-dlp बंद हो गया (कोड %d)" % rc
-            return
-        path = final_path.strip() if final_path else None
-        if path and not os.path.isabs(path):
-            path = os.path.join(OUT_DIR, path)
-        if not path or not os.path.exists(path):
-            path = _find_output(job)
-        if not path or not os.path.exists(path):
-            job["status"] = "error"
-            job["error"] = "फ़ाइल नहीं मिली"
-            return
-        job["file"] = path
-        try:
-            job["size"] = os.path.getsize(path)
-        except Exception:
-            job["size"] = 0
-        job["percent"] = 100
-        job["stage"] = STAGE_DONE
-        job["status"] = "done"
-        job["finished"] = time.time()
+        _fail(job, err)
 
 
 def start_job(job):
@@ -394,12 +813,9 @@ def start_job(job):
     th.start()
 
 
-def fetch_info(url):
+def _ytdlp_info(url):
     if not YTDLP:
         raise RuntimeError("yt-dlp नहीं मिला")
-    cached = INFO_CACHE.get(url)
-    if cached and time.time() - cached[0] < 600:
-        return cached[1]
     cmd = list(YTDLP) + [
         "-J",
         "--no-warnings",
@@ -453,9 +869,34 @@ def fetch_info(url):
         "heights": sorted(heights.keys(), reverse=True),
         "sizes": sizes,
         "is_live": bool(data.get("is_live")),
+        "source": "ytdlp",
     }
-    INFO_CACHE[url] = (time.time(), info)
     return info
+
+
+def fetch_info(url):
+    """yt-dlp first (Importly first on hosted), with the Importly metadata API as fallback."""
+    cached = INFO_CACHE.get(url)
+    if cached and time.time() - cached[0] < 600:
+        return cached[1]
+    has_importly = bool(importly_key())
+    order = [_ytdlp_info, importly_info] if not (HOSTED and has_importly) else [importly_info, _ytdlp_info]
+    errors = []
+    for fn in order:
+        if fn is importly_info and not has_importly:
+            continue
+        if fn is _ytdlp_info and not YTDLP:
+            errors.append("yt-dlp नहीं मिला")
+            continue
+        try:
+            info = fn(url)
+            INFO_CACHE[url] = (time.time(), info)
+            return info
+        except subprocess.TimeoutExpired:
+            errors.append("जानकारी लाने में बहुत देर हुई")
+        except Exception as e:  # noqa: BLE001
+            errors.append(str(e))
+    raise RuntimeError(" · ".join(errors) or "जानकारी नहीं आई")
 
 
 def list_files():
@@ -646,6 +1087,8 @@ class Handler(BaseHTTPRequestHandler):
                     "free": human_size(free),
                     "ytdlp": bool(YTDLP),
                     "ffmpeg": bool(FFMPEG),
+                    "importly": bool(importly_key()),
+                    "hosted": HOSTED,
                     "port": PORT,
                     "public": PUBLIC,
                 }
@@ -697,7 +1140,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/debug":
             import glob
             url = (query.get("url") or [""])[0].strip() or "https://www.youtube.com/watch?v=jNQXAC9IVRw"
-            out = {}
+            out = {"importly": bool(importly_key()), "hosted": HOSTED}
             try:
                 v = subprocess.run(list(YTDLP) + ["--version"], capture_output=True, text=True, timeout=20, env=ENV)
                 out["ytdlp"] = (v.stdout or "").strip()
@@ -877,6 +1320,13 @@ def main():
         print("!! yt-dlp नहीं मिला — install.sh फिर से चलाएँ")
     if not FFMPEG:
         print("!! ffmpeg नहीं मिला — pkg install ffmpeg")
+    if importly_key():
+        print(
+            "Importly fallback: चालू (%s)"
+            % ("सीधे Importly — yt-dlp रोका गया है" if HOSTED else "yt-dlp फेल होने पर")
+        )
+    else:
+        print("Importly fallback: बंद (IMPORTLY_API_KEY सेट नहीं)")
     if PUBLIC:
         threading.Thread(target=auto_cleanup_loop, daemon=True).start()
     print("YT Downloader चालू: http://%s:%d" % (HOST, PORT))
