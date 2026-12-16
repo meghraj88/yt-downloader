@@ -852,11 +852,33 @@ class Handler(BaseHTTPRequestHandler):
         self._send_json({"error": "not found"}, 404)
 
 
+def auto_cleanup_loop():
+    while True:
+        time.sleep(300)
+        try:
+            now = time.time()
+            for name in os.listdir(OUT_DIR):
+                path = os.path.join(OUT_DIR, name)
+                if not os.path.isfile(path):
+                    continue
+                age = now - os.path.getmtime(path)
+                part = name.endswith((".part", ".ytdl", ".temp"))
+                if age > (1800 if part else 3600):
+                    try:
+                        os.remove(path)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+
 def main():
     if not YTDLP:
         print("!! yt-dlp नहीं मिला — install.sh फिर से चलाएँ")
     if not FFMPEG:
         print("!! ffmpeg नहीं मिला — pkg install ffmpeg")
+    if PUBLIC:
+        threading.Thread(target=auto_cleanup_loop, daemon=True).start()
     print("YT Downloader चालू: http://%s:%d" % (HOST, PORT))
     print("फ़ाइलें यहाँ सेव होंगी: %s" % OUT_DIR)
     httpd = ThreadingHTTPServer((HOST, PORT), Handler)
