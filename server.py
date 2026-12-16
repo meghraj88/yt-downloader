@@ -191,6 +191,8 @@ def build_cmd(job):
     cmd += [
         "--no-playlist",
         "--newline",
+        "--extractor-args",
+        "youtube:player_client=android_vr,web",
         "--no-warnings",
         "--no-mtime",
         "--trim-filenames",
@@ -401,6 +403,8 @@ def fetch_info(url):
         "--no-warnings",
         "--no-playlist",
         "--no-progress",
+        "--extractor-args",
+        "youtube:player_client=android_vr,web",
         url,
     ]
     proc = subprocess.run(
