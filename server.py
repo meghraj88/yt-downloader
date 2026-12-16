@@ -84,6 +84,8 @@ def find_ytdlp():
 
 
 YTDLP = find_ytdlp()
+YT_CLIENTS = os.environ.get("YTDL_CLIENTS", "tv,web_safari,mweb,web")
+YT_EXTRACTOR_ARGS = "youtube:player_client=" + YT_CLIENTS
 FFMPEG = shutil.which("ffmpeg")
 
 JOBS = {}
@@ -192,7 +194,7 @@ def build_cmd(job):
         "--no-playlist",
         "--newline",
         "--extractor-args",
-        "youtube:player_client=android_vr,web",
+        YT_EXTRACTOR_ARGS,
         "--no-warnings",
         "--no-mtime",
         "--trim-filenames",
@@ -404,7 +406,7 @@ def fetch_info(url):
         "--no-playlist",
         "--no-progress",
         "--extractor-args",
-        "youtube:player_client=android_vr,web",
+        YT_EXTRACTOR_ARGS,
         url,
     ]
     proc = subprocess.run(
@@ -691,6 +693,34 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json({"error": "फ़ाइल नहीं मिली"}, 404)
                 return
             self._send_file(target, download=(query.get("dl") or ["0"])[0] == "1")
+            return
+        if path == "/api/debug":
+            import glob
+            url = (query.get("url") or [""])[0].strip() or "https://www.youtube.com/watch?v=jNQXAC9IVRw"
+            out = {}
+            try:
+                v = subprocess.run(list(YTDLP) + ["--version"], capture_output=True, text=True, timeout=20, env=ENV)
+                out["ytdlp"] = (v.stdout or "").strip()
+            except Exception as e:
+                out["ytdlp"] = str(e)
+            try:
+                du = subprocess.run(["du", "-sh", "/app", OUT_DIR, "/root/.cache"], capture_output=True, text=True, timeout=20, env=ENV)
+                out["disk"] = (du.stdout or "").strip()
+            except Exception as e:
+                out["disk"] = str(e)
+            out["clients"] = {}
+            for c in YT_CLIENTS.split(","):
+                c = c.strip()
+                if not c:
+                    continue
+                try:
+                    pr = subprocess.run(list(YTDLP) + ["-v", "--simulate", "--no-playlist", "--extractor-args", "youtube:player_client=" + c, url], capture_output=True, text=True, timeout=45, env=ENV)
+                    txt = (pr.stderr or "") + (pr.stdout or "")
+                    key = [l for l in txt.splitlines() if "PO Token" in l or "ERROR" in l or "player" in l.lower() or "[debug] [youtube]" in l]
+                    out["clients"][c] = {"rc": pr.returncode, "lines": key[-12:]}
+                except Exception as e:
+                    out["clients"][c] = {"error": str(e)}
+            self._send_json(out)
             return
         if path == "/api/version":
             self._send_json({"version": "1.0", "out_dir": OUT_DIR})
