@@ -1,0 +1,57 @@
+वेबसाइट को इंटरनेट पर लगाने के steps
+=====================================
+(सिर्फ़ एक बार करना है, लगभग 10 मिनट लगेंगे। सब free है।)
+
+Step 1 — GitHub account बनाओ (free)
+------------------------------------
+1. फ़ोन के Chrome में github.com खोलो।
+2. "Sign up" दबाओ → email और password डालो → account बनाओ।
+3. Email पर आया code डालकर verify करो।
+
+Step 2 — Repository बनाओ
+-------------------------
+1. GitHub में ऊपर "+" (plus) वाले button पर tap करो → "New repository"।
+2. Name में लिखो: yt-downloader
+3. "Public" चुनो → नीचे "Create repository" दबाओ।
+
+Step 3 — दो फ़ाइलें upload करो
+------------------------------
+1. Repository के पेज पर बीच में "uploading an existing file" लिखा होगा — उस पर tap करो।
+2. फ़ोन के Download > YTDownloader-deploy folder से ये 2 फ़ाइलें चुनो:
+     server.py
+     Dockerfile
+3. नीचे scroll करके "Commit changes" दबाओ।
+हो गया — अब GitHub पर तुम्हारी website की फ़ाइलें तैयार हैं।
+
+Step 4 — Render account (GitHub से एक click में)
+------------------------------------------------
+1. render.com खोलो → "Get Started" → "Sign in with GitHub"।
+2. GitHub वाला ही account चुनकर authorize करो। account बन जाएगा।
+
+Step 5 — Website चालू करो
+--------------------------
+1. Render में "New" button → "Web Service" चुनो।
+2. अपनी repository "yt-downloader" select करो → Connect।
+3. Runtime में "Docker" अपने-आप आएगा → नीचे "Create Web Service" दबाओ।
+4. 2-3 मिनट रुको। ऊपर तुम्हारा live link बनेगा, जैसे:
+   https://yt-downloader-xxxx.onrender.com
+
+Step 6 — Key लगाओ (सिर्फ़ तुम्हारे लोग चलाएँ, इसके लिए)
+---------------------------------------------------------
+1. Render के left menu में "Environment" पर जाओ।
+2. "Add Environment Variable" → Key में लिखो: YTDL_KEY
+   Value में कोई भी secret word लिखो (जैसे: merisecret123) → Save।
+3. अब तुम्हारा link यह होगा:
+   https://yt-downloader-xxxx.onrender.com/?k=merisecret123
+   यही link दोस्तों को भेजना — बिना key के site नहीं खुलेगी।
+
+बस! अब website 24 घंटे internet पर चलेगी।
+तुम्हारा फ़ोन बंद हो तब भी चलेगी, download server पर होगा।
+
+ध्यान रखो
+---------
+- Free plan में site कुछ देर use न हो तो सो जाती है। पहली बार खोलने पर
+  1 minute लग सकता है — ये normal है, घबराना मत।
+- YouTube कभी-कभी server से download रोक देता है। अगर ऐसा हो तो मुझे
+  बताना, मैं ठीक करूँगा।
+- किसी step पर अटको तो screenshot भेज देना, मैं वहीं से बता दूँगा।

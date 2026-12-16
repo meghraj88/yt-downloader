@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="hi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0b0e13">
+<title>YT डाउनलोडर — वीडियो, क्लिप, MP3</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%23ff2d2d'/%3E%3Cpath d='M26 20l18 12-18 12z' fill='white'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="wrap">
+
+  <header class="top">
+    <div class="brand">
+      <div class="logo">▶</div>
+      <div>
+        <h1>YT डाउनलोडर</h1>
+        <p class="sub">वीडियो · क्लिप · MP3</p>
+      </div>
+    </div>
+    <div class="disk" id="disk" title="खाली जगह">—</div>
+  </header>
+
+  <main>
+    <section class="card input-card">
+      <label class="lbl" for="url">YouTube लिंक</label>
+      <div class="row">
+        <input id="url" type="url" inputmode="url" placeholder="https://youtube.com/watch?v=..." autocomplete="off" spellcheck="false">
+        <button id="pasteBtn" class="icon-btn" title="क्लिपबोर्ड से पेस्ट">📋</button>
+      </div>
+      <button id="infoBtn" class="btn primary">जानकारी लाओ</button>
+    </section>
+
+    <section id="infoCard" class="card info-card hidden">
+      <div class="thumb-wrap">
+        <img id="thumb" alt="थंबनेल" loading="lazy">
+        <span id="duration" class="badge"></span>
+      </div>
+      <h2 id="title"></h2>
+      <p id="meta" class="muted"></p>
+    </section>
+
+    <section id="dlPanel" class="card hidden">
+      <div class="tabs" role="tablist">
+        <button class="tab active" data-mode="video">वीडियो</button>
+        <button class="tab" data-mode="clip">क्लिप</button>
+        <button class="tab" data-mode="audio">MP3</button>
+      </div>
+
+      <div id="panel-video" class="panel">
+        <p class="lbl">क्वालिटी</p>
+        <div id="qualities" class="chips"></div>
+        <button id="dlVideo" class="btn primary big">वीडियो डाउनलोड करें</button>
+      </div>
+
+      <div id="panel-clip" class="panel hidden">
+        <div class="times">
+          <div>
+            <label class="lbl" for="start">शुरुआत</label>
+            <input id="start" class="time" inputmode="numeric" placeholder="00:30" autocomplete="off">
+          </div>
+          <div>
+            <label class="lbl" for="end">अंत</label>
+            <input id="end" class="time" inputmode="numeric" placeholder="01:00" autocomplete="off">
+          </div>
+        </div>
+        <div class="chips quick" id="quick"></div>
+        <p class="hint" id="clipLen">—</p>
+        <p class="lbl">क्वालिटी</p>
+        <div id="qualitiesClip" class="chips"></div>
+        <label class="switch-row">
+          <input type="checkbox" id="clipAudio">
+          <span class="switch"></span>
+          <span>सिर्फ़ आवाज़ (MP3)</span>
+        </label>
+        <button id="dlClip" class="btn primary big">क्लिप डाउनलोड करें</button>
+      </div>
+
+      <div id="panel-audio" class="panel hidden">
+        <p class="muted">पूरा वीडियो MP3 में सेव होगा (बेस्ट क्वालिटी)।</p>
+        <button id="dlAudio" class="btn primary big">MP3 डाउनलोड करें</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="sect-head">
+        <h3>डाउनलोड</h3>
+        <button id="refresh" class="icon-btn small" title="रिफ़्रेश">⟳</button>
+      </div>
+      <div id="jobs" class="jobs">
+        <p class="muted empty">अभी कोई डाउनलोड नहीं</p>
+      </div>
+    </section>
+
+    <section class="card" id="filesCard">
+      <div class="sect-head">
+        <h3>सेव फ़ाइलें</h3>
+        <span id="folder" class="muted path"></span>
+      </div>
+      <div id="files" class="files">
+        <p class="muted empty">—</p>
+      </div>
+    </section>
+  </main>
+
+  <footer class="foot">फ़ाइलें फ़ोन के <b>Download/YTDownloader</b> फ़ोल्डर में सेव होती हैं</footer>
+</div>
+
+<div id="toast" class="toast"></div>
+<script src="app.js"></script>
+</body>
+</html>

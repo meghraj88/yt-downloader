@@ -1,0 +1,38 @@
+Firebase पर page लगाने की जानकारी
+=====================================
+
+एक ज़रूरी बात पहले समझ लो:
+Firebase पर सिर्फ़ website का PAGE (दिखने वाला हिस्सा) लगता है।
+Download करने वाला ENGINE (yt-dlp + ffmpeg) Firebase नहीं चला सकता —
+वो Render server पर चलेगा (GUIDE-Hindi.txt वाले steps)।
+दोनों मिलकर काम करेंगे: page Firebase पर, download Render पर।
+
+क्रम ऐसा रहेगा:
+----------
+Step A — पहले ENGINE लगाओ (Render)
+  GUIDE-Hindi.txt के steps करो। आख़िर में तुम्हें एक link मिलेगा,
+  जैसे: https://yt-downloader-xxxx.onrender.com
+
+Step B — Page में engine का link जोड़ो
+  YTDownloader-deploy > firebase > public > app.js खोलो।
+  पहली line में API_BASE = "https://YOUR-RENDER-LINK.onrender.com"
+  लिखा होगा — वहाँ अपना Render link डाल दो।
+
+Step C — Firebase project बनाओ
+  1. console.firebase.google.com खोलो (अपने Google account से)।
+  2. "Create a project" → नाम: yt-downloader → बाकी सब default → Create।
+
+Step D — Page deploy करो
+  Deploy terminal/command से होता है। जब तुम बोलोगे, मैं
+  AntiGem के terminal से करूँगा — तुम्हें सिर्फ़ एक बार
+  अपना Google login करना होगा (password मैं कभी नहीं लूँगा,
+  login तुम अपने browser में खुद करोगे)।
+  फिर page तुम्हारे project के link पर खुल जाएगा:
+    https://yt-downloader.web.app
+
+ध्यान रखो
+---------
+- Step A (Render engine) के बिना Firebase page खुलेगा लेकिन
+  download नहीं होगा — दोनों ज़रूरी हैं।
+- Key वाला link दोस्तों को भेजना: Firebase page के link के बाद
+  ?k=तुम्हारी-secret-key लगाकर (जैसे Render पर लगाई थी)।
